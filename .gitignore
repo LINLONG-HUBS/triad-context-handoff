@@ -1,0 +1,13 @@
+.context-handoff/
+context-handoff/
+__pycache__/
+*.pyc
+*.log
+*.jsonl
+*.zstd
+compact.json
+auto_snapshot.json
+hook_state.json
+progress.md
+.DS_Store
+Thumbs.db

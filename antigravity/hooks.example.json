@@ -1,0 +1,12 @@
+{
+  "agy-context-handoff": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "<PYTHON_EXE> -B -X utf8 <PATH_TO_AGY_HANDOFF_PY> hook",
+        "timeout": 10
+      }
+    ]
+  }
+}

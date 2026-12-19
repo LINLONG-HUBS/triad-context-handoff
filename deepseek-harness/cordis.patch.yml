@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh-context-handoff
+      name: "@local/dsh-context-handoff"
+      config: {}

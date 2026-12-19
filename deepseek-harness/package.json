@@ -1,0 +1,22 @@
+{
+  "name": "@local/dsh-context-handoff",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Private per-session context handoff for DeepSeek Harness: watermark reminders, redacted recent-text snapshots, automatic post-compaction rehydration.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

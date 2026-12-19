@@ -1,0 +1,28 @@
+{
+  "hooks": {
+    "PreCompact": [
+      {
+        "matcher": "^(auto|manual)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<PYTHON_EXE> -I -B -X utf8 <PROJECT_ROOT>/.codex/hooks/context-handoff.py hook --root <PROJECT_ROOT>",
+            "timeout": 8
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "^(compact|resume)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<PYTHON_EXE> -I -B -X utf8 <PROJECT_ROOT>/.codex/hooks/context-handoff.py hook --root <PROJECT_ROOT>",
+            "timeout": 8
+          }
+        ]
+      }
+    ]
+  }
+}
