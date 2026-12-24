@@ -16,7 +16,7 @@ Compaction summaries naturally decay over repeated rounds — file paths, hashes
 
 ## Shared design invariants
 
-1. **Strict per-session isolation**: Keyed by validated session/conversation ID and canonical workspace root. Missing identity skips silently — never falls back to a shared "latest" file.
+1. **Strict `(canonical_project_root, session_id)` isolation**: Subdirectories normalize upward to the nearest project root marker while independent nested subprojects stay separate. Missing identity, root mismatch (including stale `--root` flags from a different working directory), multi-root ambiguity, or projects without a handoff script stay blank — never falls back to a shared "latest" file or hardcoded global path. All three adapters also support one-shot skipping (`skip-once` / `*_HANDOFF_SKIP_ONCE=1`) while preserving saved disk files.
 2. **Public host interfaces only**: No private reflection stores, no monkey-patching compaction engines, no background daemons, no forced compaction calls.
 3. **Local-only & fail-open**: Zero network calls. Plugin/hook errors degrade cleanly without blocking normal turns or mutating rejected/aborted decisions.
 4. **Defense in depth**: Best-effort secret redaction (API keys, Bearer/Basic tokens, JWTs, PEM private keys, quoted JSON secrets) before writing snapshots; symlink/junction boundary checks on reads; atomic temp-file writes.

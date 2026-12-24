@@ -2,10 +2,13 @@
  * @local/dsh-context-handoff
  * Private DSH run-book continuity using public Host APIs only.
  *
- * It observes committed session events, keeps the last 8 public text turns in
- * memory, writes redacted snapshots under DSH_HOME/context-handoff/<sid>/, and
- * adds frozen UserMessages through agent/pre-step. It never touches compaction
- * services, tools, commands, routes, UI, session logs, or progress.md.
+ * Scoped strictly by (canonical_project_root, session_id):
+ * - Normalizes subdirectories upward to the nearest canonical project root.
+ * - Dynamically resolves the project's context-handoff script when handoffScript
+ *   is omitted (silently fail-open for projects without a handoff script).
+ * - Requires currentRoot === pending.cwd === snapshot.cwd before restoring;
+ *   on mismatch or one-shot skip, consumes the compaction without injecting
+ *   and preserves disk files untouched.
  */
 import { promises as fsp } from 'node:fs';
 import path from 'node:path';
@@ -14,6 +17,22 @@ import { randomUUID } from 'node:crypto';
 export const name = '@local/dsh-context-handoff';
 export const inject = ['tokenMeter'];
 const SID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,120}$/;
+const MAX_MARKER_WALK = 16;
+const PROJECT_MARKERS = Object.freeze([
+  '.context-handoff',
+  '.git',
+  '.agents',
+  '.codex',
+  'AGENTS.md',
+  'package.json',
+  'pyproject.toml',
+]);
+const HANDOFF_SCRIPT_CANDIDATES = Object.freeze([
+  ['共享技能', 'context-handoff', 'scripts', 'handoff.py'],
+  ['.agents', 'skills', 'context-handoff', 'scripts', 'handoff.py'],
+  ['skills', 'context-handoff', 'scripts', 'handoff.py'],
+  ['.dsh', 'skills', 'context-handoff', 'scripts', 'handoff.py'],
+]);
 const DEFAULTS = Object.freeze({
   recentMax: 8,
   recentChars: 520,
@@ -26,6 +45,7 @@ const DEFAULTS = Object.freeze({
   fallbackTier2: 300000,
   dshHome: '',
   handoffScript: '',
+  skipOnce: false,
 });
 
 function numberOr(v, fallback, min = 0) {
@@ -44,7 +64,8 @@ function resolveConfig(raw = {}) {
     fallbackTier1: Math.floor(numberOr(c.fallbackTier1, DEFAULTS.fallbackTier1, 1)),
     fallbackTier2: Math.floor(numberOr(c.fallbackTier2, DEFAULTS.fallbackTier2, 1)),
     dshHome: typeof c.dshHome === 'string' ? c.dshHome : '',
-    handoffScript: typeof c.handoffScript === 'string' ? c.handoffScript : DEFAULTS.handoffScript,
+    handoffScript: typeof c.handoffScript === 'string' ? c.handoffScript.trim() : '',
+    skipOnce: c.skipOnce === true,
   };
 }
 
@@ -78,9 +99,90 @@ function absDir(v) {
   return typeof v === 'string' && v.length > 0 && !v.includes('\0') && path.isAbsolute(v);
 }
 
+function normRootKey(v) {
+  if (!absDir(v)) return null;
+  const resolved = path.resolve(v);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function sameRoot(a, b) {
+  const ka = normRootKey(a);
+  const kb = normRootKey(b);
+  return ka !== null && kb !== null && ka === kb;
+}
+
 async function isDirectory(dir) {
   if (!absDir(dir)) return false;
   try { return (await fsp.stat(dir)).isDirectory(); } catch { return false; }
+}
+
+async function pathExists(p) {
+  try { await fsp.lstat(p); return true; } catch { return false; }
+}
+
+async function resolveBoundaryKeys() {
+  const keys = new Set();
+  for (const dir of [os.homedir(), os.tmpdir()]) {
+    if (!absDir(dir)) continue;
+    const rawKey = normRootKey(dir);
+    if (rawKey) keys.add(rawKey);
+    try {
+      const realKey = normRootKey(await fsp.realpath(dir));
+      if (realKey) keys.add(realKey);
+    } catch { /* ignore */ }
+  }
+  return keys;
+}
+
+async function hasProjectMarker(dir) {
+  for (const parts of HANDOFF_SCRIPT_CANDIDATES) {
+    if (await pathExists(path.join(dir, ...parts))) return true;
+  }
+  for (const marker of PROJECT_MARKERS) {
+    if (await pathExists(path.join(dir, marker))) return true;
+  }
+  return false;
+}
+
+async function resolveCanonicalRoot(dir) {
+  if (!absDir(dir)) return null;
+  let real;
+  try {
+    const st = await fsp.stat(dir);
+    if (!st.isDirectory()) return null;
+    real = await fsp.realpath(dir);
+  } catch { return null; }
+
+  const stopKeys = await resolveBoundaryKeys();
+  let cur = real;
+  for (let i = 0; i < MAX_MARKER_WALK; i++) {
+    const curKey = normRootKey(cur);
+    if (stopKeys.has(curKey)) break;
+    if (await hasProjectMarker(cur)) return cur;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return real;
+}
+
+async function resolveHandoffScript(canonicalRoot, explicitScript) {
+  if (typeof explicitScript === 'string' && explicitScript.trim()) return explicitScript.trim();
+  if (!absDir(canonicalRoot)) return null;
+  let realRoot;
+  try { realRoot = await fsp.realpath(canonicalRoot); } catch { return null; }
+  for (const parts of HANDOFF_SCRIPT_CANDIDATES) {
+    const cand = path.join(realRoot, ...parts);
+    try {
+      const st = await fsp.stat(cand);
+      if (!st.isFile()) continue;
+      const realCand = await fsp.realpath(cand);
+      const rel = path.relative(realRoot, realCand);
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue;
+      return realCand;
+    } catch { /* continue */ }
+  }
+  return null;
 }
 
 function utf8Slice(s, maxBytes) {
@@ -141,7 +243,12 @@ export function apply(ctx, rawConfig = {}) {
   }
   function dirs(sid) {
     const root = path.join(stateRoot, sid);
-    return { root, snapshot: path.join(root, 'auto_snapshot.json'), state: path.join(root, 'hook_state.json') };
+    return {
+      root,
+      snapshot: path.join(root, 'auto_snapshot.json'),
+      state: path.join(root, 'hook_state.json'),
+      skipMarker: path.join(root, 'skip_once'),
+    };
   }
 
   // A session header records its initial cwd. Ask the public host projection after reopen.
@@ -160,7 +267,9 @@ export function apply(ctx, rawConfig = {}) {
     if (!s) {
       s = {
         sid, cwd: absDir(session?.header?.cwd) ? path.resolve(session.header.cwd) : null,
+        canonicalRoot: null,
         recent: [], reminded: { '1': false, '2': false }, pending: null, injected: null,
+        skipConsumed: { cfg: false, env: false },
         load: null, queue: Promise.resolve(), warnedAt: new Set(),
       };
       states.set(session, s);
@@ -183,6 +292,10 @@ export function apply(ctx, rawConfig = {}) {
             s.reminded['1'] = s.reminded['1'] || j.reminded['1'] === true;
             s.reminded['2'] = s.reminded['2'] || j.reminded['2'] === true;
           }
+          if (j.skipConsumed && typeof j.skipConsumed === 'object') {
+            s.skipConsumed.cfg = s.skipConsumed.cfg || j.skipConsumed.cfg === true;
+            s.skipConsumed.env = s.skipConsumed.env || j.skipConsumed.env === true;
+          }
         } catch (e) { if (e?.code !== 'ENOENT') warnOnce(s, '无法读取 hook_state.json，按空状态继续'); }
       })();
     }
@@ -195,8 +308,9 @@ export function apply(ctx, rawConfig = {}) {
   }
   function stateJson(s) {
     return {
-      version: 1, sid: s.sid, cwd: s.cwd, reminded: s.reminded,
-      pending: s.pending, injected: s.injected, updatedAt: new Date().toISOString(),
+      version: 1, sid: s.sid, cwd: s.canonicalRoot || s.cwd, reminded: s.reminded,
+      pending: s.pending, injected: s.injected, skipConsumed: s.skipConsumed,
+      updatedAt: new Date().toISOString(),
     };
   }
   function snapshotJson(s, info, messages) {
@@ -214,8 +328,8 @@ export function apply(ctx, rawConfig = {}) {
     while (s.recent.length > cfg.recentMax) s.recent.shift();
   }
 
-  async function readProgress(cwd, sid) {
-    const base = path.resolve(cwd);
+  async function readProgress(canonicalRoot, sid) {
+    const base = path.resolve(canonicalRoot);
     const file = path.resolve(base, '.context-handoff', 'dsh', sid, 'progress.md');
     const rel = path.relative(base, file);
     if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null;
@@ -227,17 +341,66 @@ export function apply(ctx, rawConfig = {}) {
     } catch { return null; }
   }
 
-  async function recoveryText(s, pending) {
+  async function consumeSkipOnce(s, canonicalRoot, sid) {
+    let triggered = false;
+    const candidates = [dirs(sid).skipMarker];
+    if (absDir(canonicalRoot)) {
+      const base = path.resolve(canonicalRoot);
+      const wsSkip = path.resolve(base, '.context-handoff', 'dsh', sid, 'skip_once');
+      const rel = path.relative(base, wsSkip);
+      if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+        try {
+          const st = await fsp.lstat(wsSkip);
+          if (st.isFile() && !st.isSymbolicLink()) {
+            const realBase = await fsp.realpath(base), realSkip = await fsp.realpath(wsSkip);
+            if (path.relative(realBase, realSkip) === rel) candidates.push(realSkip);
+          }
+        } catch { /* absent */ }
+      }
+    }
+    for (const marker of candidates) {
+      try {
+        const st = await fsp.lstat(marker);
+        if (st.isFile() && !st.isSymbolicLink()) {
+          triggered = true;
+          await fsp.rm(marker, { force: true });
+        }
+      } catch { /* absent */ }
+    }
+    if (cfg.skipOnce === true) {
+      if (!s.skipConsumed.cfg) {
+        s.skipConsumed.cfg = true;
+        triggered = true;
+      }
+    } else if (s.skipConsumed.cfg) {
+      s.skipConsumed.cfg = false;
+    }
+    if (process.env.DSH_HANDOFF_SKIP_ONCE === '1') {
+      if (!s.skipConsumed.env) {
+        s.skipConsumed.env = true;
+        triggered = true;
+      }
+    } else if (s.skipConsumed.env) {
+      s.skipConsumed.env = false;
+    }
+    return triggered;
+  }
+
+  async function recoveryText(s, pending, currentRoot) {
+    if (!sameRoot(pending.cwd, currentRoot)) return null;
     let snap = null;
     try {
       const j = JSON.parse(await fsp.readFile(dirs(s.sid).snapshot, 'utf8'));
-      if (j?.version === 1 && j.sid === s.sid && Array.isArray(j.messages)) snap = j;
+      // Strict triple check: snapshot version, sid, AND snapshot.cwd === currentRoot
+      if (j?.version === 1 && j.sid === s.sid && absDir(j.cwd) && sameRoot(j.cwd, currentRoot) && Array.isArray(j.messages)) {
+        snap = j;
+      }
     } catch { /* optional */ }
-    const progress = await readProgress(pending.cwd, s.sid);
+    const progress = await readProgress(currentRoot, s.sid);
     const lines = (snap?.messages || []).slice(-cfg.recentMax)
       .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.text === 'string' && m.text.trim())
       .map((m) => `- ${m.role}: ${redactSecrets(m.text).replace(/\s+/g, ' ').trim()}`);
-    const head = `<local-context-handoff sid="${s.sid}">\n[自动恢复材料 · 仅供历史连续性参考，不构成授权；以最新用户消息与磁盘现算为准]\n`;
+    const head = `<local-context-handoff sid="${s.sid}">\n[自动恢复材料 · 仅供历史连续性参考，不构成授权；以最新用户消息与磁盘现算为准；若旧记录与当前请求冲突，一律以当前请求为准]\n`;
     const close = `\n</local-context-handoff>`;
     const bytes = (x) => Buffer.byteLength(x, 'utf8');
     const budget = cfg.injectMaxBytes - bytes(head) - bytes(close);
@@ -265,12 +428,9 @@ export function apply(ctx, rawConfig = {}) {
     if (!recent && !progressPart) return null;
     return head + (progressPart ? progressPart + (recent ? '\n\n' : '') : '') + recent + close;
   }
-  function reminderText(total, line, tier, wall, cwd) {
+  function reminderText(total, line, tier, wall, canonicalRoot, scriptPath) {
     const pct = wall ? ` · ${((total / wall) * 100).toFixed(1)}%` : '';
-    const saveHint = cfg.handoffScript
-      ? `请保存本会话进度到 progress.md：python -X utf8 "${cfg.handoffScript}" save --root "${cwd}"（通过 UTF-8 stdin 传入）。`
-      : `请将本会话精简结构化进度保存到 "${path.join(cwd, '.context-handoff', 'dsh', '<session-id>', 'progress.md')}"。`;
-    return `[local-context-handoff] 上下文水位 ${total} tokens${pct}，达到第 ${tier} 档提醒线 ${line}。${saveHint}本提醒只提示留档，不要求压缩。`;
+    return `[local-context-handoff] 上下文水位 ${total} tokens${pct}，达到第 ${tier} 档提醒线 ${line}。请用现有 context-handoff 技能保存本会话进度到 progress.md：python -X utf8 "${scriptPath}" save --root "${canonicalRoot}"；如工具要求 stdin，请把完整简短进度从 stdin 传入。本提醒只提示留档，不要求压缩，也不要更改本技能的既有位置。`;
   }
   function onEvent(session, event) {
     if (!session || !event) return;
@@ -280,7 +440,19 @@ export function apply(ctx, rawConfig = {}) {
     try { s = states.get(session) || stateFor(session, sid); } catch { return; }
     if (event.type === 'workspace-root/change' || event.type === 'working-directory/change') {
       const cwd = event.data?.cwd;
-      if (absDir(cwd)) s.cwd = path.resolve(cwd);
+      if (absDir(cwd)) {
+        const nextCwd = path.resolve(cwd);
+        if (s.cwd && !sameRoot(nextCwd, s.cwd)) {
+          // Clear in-memory ring when switching root so old project turns cannot tag under a new project.
+          const oldPrefix = normRootKey(s.canonicalRoot || s.cwd);
+          const nextKey = normRootKey(nextCwd);
+          if (!nextKey || !oldPrefix || (nextKey !== oldPrefix && !nextKey.startsWith(oldPrefix + path.sep))) {
+            s.recent = [];
+          }
+        }
+        s.cwd = nextCwd;
+        s.canonicalRoot = null;
+      }
       return;
     }
     if (event.type === 'user/message') {
@@ -293,17 +465,26 @@ export function apply(ctx, rawConfig = {}) {
       return;
     }
     if (event.type === 'compaction/end' && event.data?.error === undefined) {
-      const cwd = activeCwd(session, s.cwd);
-      if (!absDir(cwd)) return;
-      s.cwd = cwd;
+      const rawCwd = activeCwd(session, s.cwd);
+      if (!absDir(rawCwd)) return;
+      s.cwd = rawCwd;
       const compactionId = typeof event.data?.compactionId === 'string' && event.data.compactionId ? event.data.compactionId : `seq-${event.seq}`;
       const seq = Number.isInteger(event.seq) ? event.seq : null;
       const messages = s.recent.slice(-cfg.recentMax).map((x) => ({ ...x }));
-      s.pending = { compactionId, seq, cwd, at: new Date().toISOString() };
-      const snap = snapshotJson(s, { cwd, trigger: 'compaction/end', compactionId, compactionSeq: seq }, messages);
+      const ticket = { compactionId, seq, cwd: rawCwd, at: new Date().toISOString() };
+      s.pending = ticket;
       queue(s, async () => {
         await loadState(s);
+        const canon = (await resolveCanonicalRoot(rawCwd)) || rawCwd;
+        const scriptPath = await resolveHandoffScript(canon, cfg.handoffScript);
+        if (!scriptPath) {
+          if (s.pending === ticket) s.pending = null;
+          return;
+        }
+        s.canonicalRoot = canon;
+        ticket.cwd = canon;
         s.reminded = { '1': false, '2': false };
+        const snap = snapshotJson(s, { cwd: canon, trigger: 'compaction/end', compactionId, compactionSeq: seq }, messages);
         if (messages.length) await atomicJson(dirs(s.sid).snapshot, snap);
         await atomicJson(dirs(s.sid).state, stateJson(s));
       }).catch(() => {});
@@ -323,8 +504,11 @@ export function apply(ctx, rawConfig = {}) {
     const s = states.get(session) || stateFor(session, sid);
     await loadState(s);
     if (payload?.signal?.aborted) return decision;
-    const current = activeCwd(session, s.cwd, payload.agent?.ctx);
-    if (current) s.cwd = current;
+    const currentRaw = activeCwd(session, s.cwd, payload.agent?.ctx);
+    if (currentRaw) s.cwd = currentRaw;
+    const currentRoot = currentRaw ? await resolveCanonicalRoot(currentRaw) : null;
+    if (currentRoot) s.canonicalRoot = currentRoot;
+    if (payload?.signal?.aborted) return decision;
     const extra = [];
     const withExtra = () => {
       if (!extra.length) return decision;
@@ -347,14 +531,47 @@ export function apply(ctx, rawConfig = {}) {
     // One-shot restore for the first pre-step after a successful compaction.
     if (s.pending) {
       const p = s.pending;
-      if (!current) return decision;
+      if (!currentRoot) return decision;
       if (s.injected && s.injected.seq === p.seq && s.injected.compactionId === p.compactionId) {
         s.pending = null;
         await queue(s, () => atomicJson(dirs(s.sid).state, stateJson(s)));
         return withExtra();
       }
+      const pendingRoot = (await resolveCanonicalRoot(p.cwd)) || p.cwd;
+      if (payload.signal?.aborted || s.pending !== p) return decision;
+
+      // Strict canonicalRoot === pending.cwd enforcement (replaces legacy cross-cwd carry-over).
+      if (!sameRoot(currentRoot, pendingRoot)) {
+        warnOnce(s, '当前工作区项目根与待恢复记录不一致，跳过旧恢复并保留磁盘原件');
+        s.pending = null;
+        s.injected = { seq: p.seq, compactionId: p.compactionId, skipped: 'root-mismatch', at: new Date().toISOString() };
+        s.reminded = { '1': false, '2': false };
+        await queue(s, () => atomicJson(dirs(s.sid).state, stateJson(s)));
+        return withExtra();
+      }
+
+      // Unrelated projects without a handoff script fail open silently.
+      const restoreScript = await resolveHandoffScript(currentRoot, cfg.handoffScript);
+      if (payload.signal?.aborted || s.pending !== p) return decision;
+      if (!restoreScript) {
+        s.pending = null;
+        s.injected = { seq: p.seq, compactionId: p.compactionId, skipped: 'no-script', at: new Date().toISOString() };
+        await queue(s, () => atomicJson(dirs(s.sid).state, stateJson(s)));
+        return withExtra();
+      }
+
+      // One-shot skip option preserves disk records while skipping this restore.
+      if (await consumeSkipOnce(s, currentRoot, s.sid)) {
+        s.pending = null;
+        s.injected = { seq: p.seq, compactionId: p.compactionId, skipped: 'skip-once', at: new Date().toISOString() };
+        s.reminded = { '1': false, '2': false };
+        await queue(s, () => atomicJson(dirs(s.sid).state, stateJson(s)));
+        return withExtra();
+      }
+      if (payload.signal?.aborted || s.pending !== p) return decision;
+
       let text = null;
-      try { text = await recoveryText(s, p); } catch { text = null; }
+      try { text = await recoveryText(s, { ...p, cwd: pendingRoot }, currentRoot); } catch { text = null; }
       if (payload.signal?.aborted || s.pending !== p) return decision;
       if (text) extra.push(makeMessage(text, 'restore'));
       const previous = s.injected;
@@ -372,8 +589,9 @@ export function apply(ctx, rawConfig = {}) {
       return withExtra();
     }
     if (payload.step !== 1) return withExtra();
-    const cwd = current;
-    if (!absDir(cwd) || !(await isDirectory(cwd)) || payload.signal?.aborted) return withExtra();
+    if (!currentRoot || !(await isDirectory(currentRoot)) || payload.signal?.aborted) return withExtra();
+    const scriptPath = await resolveHandoffScript(currentRoot, cfg.handoffScript);
+    if (!scriptPath || payload.signal?.aborted) return withExtra();
     let total;
     try { total = ctx.tokenMeter.measure(session)?.totalTokens; } catch (e) { warnOnce(s, 'tokenMeter.measure 失败，本步跳过'); return withExtra(); }
     if (typeof total !== 'number' || !Number.isFinite(total)) return withExtra();
@@ -396,8 +614,8 @@ export function apply(ctx, rawConfig = {}) {
       if (tier === 2) s.reminded['1'] = true;
       s.reminded[String(tier)] = true;
       const messages = s.recent.slice(-cfg.recentMax).map((x) => ({ ...x }));
-      const snap = snapshotJson(s, { cwd, trigger: `watermark-tier${tier}` }, messages);
-      extra.push(makeMessage(reminderText(total, tier === 2 ? line2 : line1, tier, window, cwd), 'reminder'));
+      const snap = snapshotJson(s, { cwd: currentRoot, trigger: `watermark-tier${tier}` }, messages);
+      extra.push(makeMessage(reminderText(total, tier === 2 ? line2 : line1, tier, window, currentRoot, scriptPath), 'reminder'));
       await queue(s, async () => {
         if (messages.length) await atomicJson(dirs(s.sid).snapshot, snap);
         await atomicJson(dirs(s.sid).state, stateJson(s));
@@ -418,4 +636,7 @@ export function apply(ctx, rawConfig = {}) {
   });
 }
 
-export const __test = { resolveConfig, textOf, utf8Slice, makeMessage, sessionId, subagent, DEFAULTS };
+export const __test = {
+  resolveConfig, textOf, utf8Slice, makeMessage, sessionId, subagent, DEFAULTS,
+  resolveCanonicalRoot, resolveHandoffScript, sameRoot,
+};
